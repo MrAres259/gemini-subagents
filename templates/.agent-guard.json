@@ -1,0 +1,11 @@
+{
+  "categories": {
+    "test": { "timeout": 240, "idle": 90 },
+    "build": { "timeout": 480, "idle": 150 }
+  },
+  "env": {},
+  "passthrough_patterns": [],
+  "daemon_patterns": [],
+  "never_wrap_patterns": [],
+  "deny_patterns": []
+}
