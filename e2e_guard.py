@@ -1,20 +1,46 @@
-"""End-to-end: guard rewrites a command, PowerShell runs the rewritten command line."""
-import json, subprocess, sys, time
-sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+"""End-to-end check on this machine: the guard rewrites a command and PowerShell runs the result.
+
+    python e2e_guard.py
+
+Unlike test_guard.py (pure logic), this really executes run-safe.ps1, so it proves the wrapper,
+the base64 hand-off, exit codes and the timeout kill all work here. Needs Windows PowerShell.
+"""
+import json
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
 import guard
 
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+work = Path(tempfile.mkdtemp(prefix="agent-guard-e2e-"))
+(work / "ok.py").write_text("print('hello from python')\n", encoding="utf-8")
+(work / "slow.py").write_text("import time\nprint('start', flush=True)\ntime.sleep(600)\n", encoding="utf-8")
+(work / ".agent-guard.json").write_text(json.dumps({"categories": {"other": {"timeout": 6, "idle": 4}}}))
+
 CASES = [
-    ("ps syntax + exit 7", r"$x = 'ok'; Write-Output ('ps-syntax ' + $x); cmd /c exit 7", r"C:\Users\Administrator\Desktop\Hackathon", 7),
-    ("pytest one file", "python -m pytest tests/test_core_ids.py -q -p no:cacheprovider --basetemp=.pytest_tmp/e2e", r"C:\Users\Administrator\Desktop\Hackathon\backend", 0),
-    ("npm test (vitest)", "npm test", r"C:\Users\Administrator\Desktop\Hackathon\frontend", 0),
-    ("quotes inside", 'python -c "import sys; print(\'quoted \u2265 ok\'); sys.exit(0)"', r"C:\Users\Administrator\Desktop\Hackathon", 0),
+    # (name, command, expected exit code)
+    ("powershell syntax + exit 7", "$x = 'ok'; Write-Output ('ps-syntax ' + $x); cmd /c exit 7", 7),
+    ("python script", "python ok.py", 0),
+    ("inner double quotes", 'python -c "import sys; print(\'quoted ok\'); sys.exit(0)"', 0),
+    ("hang is killed (exit 124)", "python slow.py", 124),
 ]
-for name, cmd, cwd, want in CASES:
-    r = guard.decide({"toolCall": {"name": "run_command", "args": {"CommandLine": json.dumps(cmd), "Cwd": json.dumps(cwd), "WaitMsBeforeAsync": json.dumps(5000)}}})
-    cl = json.loads(r["overwrite"]["CommandLine"])
+
+failed = 0
+for name, cmd, want in CASES:
+    r = guard.decide({"toolCall": {"name": "run_command",
+                                   "args": {"CommandLine": cmd, "Cwd": str(work), "WaitMsBeforeAsync": 5000}}})
+    cl = r["overwrite"]["CommandLine"]
     t = time.time()
-    p = subprocess.run(["powershell", "-NoProfile", "-Command", cl], cwd=cwd, capture_output=True, timeout=300)
+    p = subprocess.run(["powershell", "-NoProfile", "-Command", cl], cwd=work, capture_output=True, timeout=120)
     out = p.stdout.decode("utf-8", "replace")
-    summary = [l for l in out.splitlines() if "[run-safe]" in l]
+    summary = next((l for l in reversed(out.splitlines()) if "[run-safe]" in l), out[-200:])
     ok = p.returncode == want
-    print(f"{'OK ' if ok else 'BAD'} {name:20} rc={p.returncode} want={want} {time.time()-t:.1f}s :: {summary[-1].split(' logs=')[0] if summary else out[-300:]}")
+    failed += not ok
+    print(f"{'OK ' if ok else 'BAD'} {name:28} rc={p.returncode} want={want} {time.time() - t:4.1f}s :: "
+          f"{summary.split(' logs=')[0]}")
+
+sys.exit(1 if failed else 0)
