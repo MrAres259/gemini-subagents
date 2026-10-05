@@ -57,13 +57,17 @@ the hook's `allow` decision and its `permissionOverrides` do not cover it (verif
 subagent cannot answer that prompt, so without the rule it waits forever. The rule only concerns
 terminal commands; the guard keeps filtering them. `install.ps1 -Uninstall` removes it.
 
-## Known limit: subagents from `define_subagent`
+## Coder agents: `coder-alpha` … `coder-eta`
 
 `define_subagent` always writes `inheritCustomizations: false` and has no parameter to change it.
-Those subagents load **no** rules, no `AGENTS.md` and **no hooks, this guard included** (verified:
-the guard log stayed empty for such a subagent, and its commands went back to the slow sandboxed
-path). To protect them, define the worker agents ahead of time in an `agent.md` with
-`inheritCustomizations: true` and launch those, or edit the generated `agent.md` before invoking it.
+Subagents created that way load **no** rules, no `AGENTS.md` and **no hooks, this guard included**
+(verified: the guard log stayed empty for such a subagent, and its commands went back to the slow
+sandboxed path).
+
+So the installer also installs seven predefined fullstack coders in `~/.gemini/config/agents/`,
+generated from `agents/coder.template.md` by `agents/make_agents.py`, with
+`inheritCustomizations: true`. Launch these by name (`/agent run coder-alpha ...`) instead of letting
+the orchestrator define new ones. To change all seven, edit the template and run `install.ps1` again.
 
 ## Per-project configuration: `.agent-guard.json`
 

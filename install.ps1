@@ -54,6 +54,9 @@ if ($Uninstall) {
         Write-Utf8NoBom $hooksFile ($hooks | ConvertTo-Json -Depth 20)
     }
     Remove-Item -Path $ruleFile -ErrorAction SilentlyContinue
+    foreach ($d in Get-ChildItem -Path (Join-Path $src 'agents') -Directory -ErrorAction SilentlyContinue) {
+        Remove-Item -Path (Join-Path (Join-Path $cfgRoot 'agents') $d.Name) -Recurse -Force -ErrorAction SilentlyContinue
+    }
     $cliSettings = Join-Path $env:USERPROFILE '.gemini\antigravity-cli\settings.json'
     if (Test-Path $cliSettings) {
         & python -c "import json,sys; p=sys.argv[1]; s=json.load(open(p,encoding='utf-8')); a=s.get('permissions',{}).get('allow',[]); r='unsandboxed(regex:.*)'; (a.remove(r) if r in a else None); json.dump(s,open(p,'w',encoding='utf-8'),indent=2,ensure_ascii=False)" $cliSettings
@@ -65,7 +68,7 @@ if ($Uninstall) {
 # 1. code
 if ((Resolve-Path $src).Path.TrimEnd('\') -ne $dst.TrimEnd('\')) {
     New-Item -ItemType Directory -Force -Path $dst | Out-Null
-    foreach ($f in 'guard.py', 'run-safe.ps1', 'hooks.template.json', 'terminal-execution.md', 'README.md', 'test_guard.py', 'install.ps1', 'templates') {
+    foreach ($f in 'guard.py', 'run-safe.ps1', 'hooks.template.json', 'terminal-execution.md', 'README.md', 'test_guard.py', 'install.ps1', 'templates', 'agents') {
         $p = Join-Path $src $f
         if (Test-Path $p) { Copy-Item -Path $p -Destination $dst -Recurse -Force }
     }
@@ -89,6 +92,24 @@ Write-Utf8NoBom $hooksFile ($hooks | ConvertTo-Json -Depth 20)
 New-Item -ItemType Directory -Force -Path $ruleDir | Out-Null
 Copy-Item -Path (Join-Path $dst 'terminal-execution.md') -Destination $ruleFile -Force
 
+# 3b. coder agents (coder-alpha .. coder-eta) with inheritCustomizations: true, so they get the
+#     hook, the rules and each repo's AGENTS.md (agents made by define_subagent never do).
+$agentsSrc = Join-Path $dst 'agents'
+$agentsDst = Join-Path $cfgRoot 'agents'
+$agentNames = @()
+if (Test-Path $agentsSrc) {
+    & python (Join-Path $agentsSrc 'make_agents.py') | Out-Null
+    foreach ($d in Get-ChildItem -Path $agentsSrc -Directory) {
+        $md = Join-Path $d.FullName 'agent.md'
+        if (Test-Path $md) {
+            $target = Join-Path $agentsDst $d.Name
+            New-Item -ItemType Directory -Force -Path $target | Out-Null
+            Copy-Item -Path $md -Destination (Join-Path $target 'agent.md') -Force
+            $agentNames += $d.Name
+        }
+    }
+}
+
 # 4. global guard config (keep the user's edits; only set the sandbox mode)
 $gcFile = Join-Path $dst 'guard.config.json'
 $gc = Read-Json $gcFile
@@ -111,6 +132,7 @@ Write-Output "  code:    $dst"
 Write-Output "  hook:    $hooksFile"
 Write-Output "  rule:    $ruleFile"
 Write-Output "  config:  $gcFile  (bypass_sandbox=$SandboxMode)"
+Write-Output "  agents:  $($agentNames -join ', ')  -> $agentsDst"
 if ($SandboxMode -ne 'never') {
     Write-Output '  MANUAL STEP (see README, "Sandbox permission"): add "unsandboxed(regex:.*)" to permissions.allow'
     Write-Output '  in %USERPROFILE%\.gemini\antigravity-cli\settings.json, or every out-of-sandbox command will wait for approval.'
