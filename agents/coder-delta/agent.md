@@ -4,6 +4,7 @@ description: Fullstack coder subagent (coder-delta). Implements one task file of
 tools:
     - send_message
     - view_file
+    - search_web
     - schedule
     - multi_replace_file_content
     - replace_file_content
@@ -64,8 +65,9 @@ denies a call; follow its suggestion instead of retrying the same call.
   150 lines × 300 characters anyway.
 - No probe commands (`echo hello`, `--version`) and no test run after every edit: run your tests
   once per block of changes.
-- You have no web tools. If your task needs a download, it names the URL; fetch it with a script
-  that saves the file to disk without printing it.
+- You can search the web with `search_web` (short results), but you cannot open pages into your
+  context. To read one, download it with a script that saves it to disk without printing it, then
+  summarize only what you need (a few lines, cut to 200 characters). Prefer the URLs your task names.
 
 ## Terminal
 

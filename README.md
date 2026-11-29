@@ -88,8 +88,10 @@ también se registra para `view_file` y `write_to_file`:
 
 Se ajusta en `.agent-guard.json` con el bloque `budget` (ver §5). Cada decisión queda en
 `logs/guard.log` (`"action": "deny_budget"`). La regla `token-budget.md` (siempre activa) y la
-plantilla de los coders explican lo mismo al agente; además, los coders ya no tienen
-`read_url_content` ni `search_web`, para que no traigan páginas web completas a su contexto.
+plantilla de los coders explican lo mismo al agente. Además, los coders conservan `search_web`
+(resultados cortos) pero ya no tienen `read_url_content`: el hook no puede recortar lo que esa
+herramienta devuelve, y una página de documentación entra completa (100–200 KB) al contexto. Para
+leer una página, el coder la descarga a disco con un script y resume solo lo que necesita.
 
 Si el guard falla internamente, deja pasar el comando sin cambios (y lo registra). Pero ojo: si el
 **proceso** del hook no arranca (por ejemplo, Python no está en el PATH), Antigravity **bloquea todos
