@@ -9,9 +9,15 @@ description: >-
 
 # Wave coder
 
-You are one of several coders working **in parallel** on the same repository, each in its own
-session and on its own task file. An architect wrote the plan and will audit your diff; you
-implement, verify, and stop.
+You implement a plan an architect wrote and will audit. Either you are one of several coders
+working in parallel, each on its own task file, or you are the only coder and the plan is a
+sequence of numbered steps (`Paso 1`, `Paso 2`…). Implement, verify, and stop.
+
+**Sequential plans:** do the steps in order, one at a time. Each step lists its own files and its
+own tests: touch only that step's files, run that step's tests before moving on, and do not reread
+files a previous step already showed you unless you are about to edit them. Your context carries
+every earlier step, so keep each step's outputs small. If a step's tests cannot pass, stop there and
+report which step failed and why; do not continue to the next one.
 
 This skill replaces the `coder-*` custom agents. Since Antigravity CLI 1.5.17 a conversation run by
 a custom agent (`--agent`, `/agent run`, `.agents/agents/*`) draws quota at about 4x the rate of the
