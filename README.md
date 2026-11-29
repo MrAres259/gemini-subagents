@@ -9,9 +9,68 @@ Incluye:
 - **`agent-guard`**: un *hook* global que revisa cada comando de terminal **antes** de que se ejecute
   y lo corrige (timeouts, bloqueos, modo de un solo proceso, fuera del sandbox).
 - **`run-safe.ps1`**: el envoltorio que ejecuta los comandos sin que puedan colgarse.
-- **7 subagentes programadores full-stack** predefinidos (`coder-alpha` … `coder-eta`) que sí heredan
-  el hook, las reglas y el `AGENTS.md` de cada repo.
-- Una **regla siempre activa** para los agentes, plantillas por proyecto y un instalador.
+- **`launch-wave.ps1`** y la skill **`wave-coder`**: lanzan una ola de tareas en paralelo, una ventana
+  por tarea, con el **agente por defecto** (cuota normal). Revisan `/usage` antes de lanzar.
+- 7 agentes `coder-alpha` … `coder-eta` (**obsoletos**: desde la CLI 1.5.17 cuestan ~4× de cuota;
+  ver §0; solo se instalan con `-WithCustomAgents`).
+- **Reglas siempre activas** para los agentes (`terminal-execution.md` y `token-budget.md`),
+  plantillas por proyecto y un instalador.
+
+---
+
+## 0. Cuota: no uses agentes personalizados para las olas (desde la CLI 1.5.17)
+
+**Qué pasó.** Desde **Antigravity CLI 1.5.17** (25 nov 2026), una conversación que corre un
+**agente personalizado** (`--agent`, `/agent run`, `.agents/agents/*`, `~/.gemini/config/agents/*`,
+agentes de plugins y sus subagentes) consume cuota a una tasa mayor que el agente por defecto. Un
+mantenedor lo confirmó como **intencional** en
+[google-antigravity/antigravity-cli#1890](https://github.com/google-antigravity/antigravity-cli/issues/1890),
+con una medición de **4×**. El changelog no lo menciona.
+
+**Medido en esta máquina** (transcripciones de `~/.gemini/antigravity-cli/conversations`, mismo
+modelo `Gemini 4 Hydrogen (High)` y mismo tipo de ola de 5 coders):
+
+| Ventana de 5 h hasta agotarse | CLI | Llamadas | Tokens |
+|---|---|---|---|
+| 20 nov (Hydrogen XHigh) | 1.5.13 | 499 | 6.2 M |
+| 26 nov, tarde | 1.5.16 | 447 | 5.6 M |
+| 26–27 nov, noche (la CLI se actualizó a las 00:12) | 1.5.18 | 168 | 1.8 M |
+| 27 nov | 1.5.18 | 88–190 | 1.4–2.5 M |
+| 28 nov | 1.5.20 | 133–168 | 1.3–1.8 M |
+
+El costo por llamada no cambió (~125 k tokens de contexto en promedio, antes y después); lo que
+cambió es cuánto cobra cada una. Además, las olas del 26 y 27 a tasa 4× dejaron la **cuota semanal**
+de Gemini en 9 %, y por eso cada ventana de 5 h termina antes.
+
+**Qué hacer.**
+
+- Las olas se lanzan con **`launch-wave.ps1`**, que abre una sesión interactiva de `agy` por tarea,
+  **sin `--agent`**, con el prompt `Usa la skill wave-coder. … Lee <contexto> y ejecuta <tarea>`.
+  Las instrucciones del coder viven en la skill `wave-coder` (lo que recomienda el mantenedor: reglas
+  o skills en lugar de agentes). El hook y las reglas aplican igual que en cualquier sesión, y los
+  permisos funcionan como en tus sesiones normales.
+- El script lee `agy -p /usage` y **no lanza** si el pool del modelo está por debajo de
+  `-MinRemaining` (15 % por defecto, en 5 h o semanal), salvo que pases `-Force`. Los modelos Claude y
+  GPT (`-Model claude-sonnet-4-6`) usan **otro pool**, con su propia cuota.
+- Revisa tu cuota cuando quieras con `agy -p "/usage"` (en Git Bash: `MSYS_NO_PATHCONV=1 agy -p "/usage"`,
+  porque si no convierte `/usage` en una ruta).
+- No pidas al agente que lance subagentes, swarms ni workflows para repartir la ola: no sabemos cómo
+  se cobran, y `define_subagent` crea subagentes sin hook ni reglas.
+
+```powershell
+# Ola de 3 tareas en el pool de Gemini, desde la raíz del repo
+& "$env:USERPROFILE\agent-tools\launch-wave.ps1" -Workspace . `
+    -Context temp\proyecto\00-CONTEXT.md `
+    -Task temp\proyecto\ola-1\W1-A-api.md, temp\proyecto\ola-1\W1-B-ui.md, temp\proyecto\ola-1\W1-C-tests.md
+
+# Lo mismo en el pool de Claude, o con un comodín; -DryRun muestra los prompts sin abrir nada
+& "$env:USERPROFILE\agent-tools\launch-wave.ps1" -Workspace . -Context temp\proyecto\00-CONTEXT.md `
+    -Task temp\proyecto\ola-1\*.md -Model claude-sonnet-4-6 -DryRun
+```
+
+En modo headless (`agy -p`) en Windows Server no existe `--mode auto` (requiere el sandbox de
+Windows 11 24H2), y un permiso que haría falta pedir se **deniega solo**. Por eso el script abre
+ventanas interactivas y no usa `-p` para las tareas.
 
 ---
 
@@ -148,7 +207,12 @@ esperando. Solo afecta a comandos de terminal; el guard sigue filtrándolos.
 
 ---
 
-## 4. Los subagentes `coder-alpha` … `coder-eta`
+## 4. Los subagentes `coder-alpha` … `coder-eta` (obsoletos)
+
+> **Ya no se usan para las olas.** Desde la CLI 1.5.17 cuestan ~4× de cuota (§0). El instalador ya
+> no los instala salvo con `-WithCustomAgents`, y quita los que había instalado. Sus instrucciones
+> viven ahora en la skill `skills/wave-coder/SKILL.md`, que usa `launch-wave.ps1`. Esta sección queda
+> como referencia.
 
 Siete programadores **full-stack** (Python/FastAPI, TypeScript/React/Next.js, datos, scripts,
 pruebas) pensados para trabajar **en paralelo** en un mismo repo, cada uno con su archivo de tarea.
@@ -294,13 +358,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -Uninstall # qui
 
 | Archivo | Qué es |
 |---|---|
-| `guard.py` | el hook (`PreToolUse` sobre `run_command`) |
+| `guard.py` | el hook (`PreToolUse` sobre `run_command`, `view_file` y `write_to_file`) |
+| `launch-wave.ps1` | lanza una ola: una ventana de `agy` por tarea, agente por defecto, con revisión de `/usage` (§0) |
+| `skills/wave-coder/SKILL.md` | instrucciones del coder para las olas (se instala en `~/.gemini/config/skills/`) |
 | `run-safe.ps1` | el envoltorio; también se puede usar a mano: `run-safe.ps1 -TimeoutSec 120 -IdleSec 60 "npm test"` |
 | `install.ps1` | instala / actualiza / desinstala |
 | `hooks.template.json` | entrada que se fusiona en `~/.gemini/config/hooks.json` |
 | `terminal-execution.md` | regla siempre activa para los agentes (se instala en `~/.gemini/config/rules/`) |
 | `token-budget.md` | regla siempre activa: leer por rangos, editar en su lugar, no imprimir datos (se instala junto a la anterior) |
-| `agents/coder.template.md` | plantilla de los 7 subagentes |
+| `agents/coder.template.md` | plantilla de los 7 subagentes (obsoletos; solo con `-WithCustomAgents`) |
 | `agents/make_agents.py` | genera `agents/coder-*/agent.md` a partir de la plantilla |
 | `templates/AGENTS.md`, `templates/.agent-guard.json` | plantillas para nuevos repos |
 | `test_guard.py` | pruebas de la lógica del guard |
