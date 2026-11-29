@@ -9,7 +9,8 @@
   - Hard timeout (-TimeoutSec) and inactivity timeout (-IdleSec: no new output
     for N seconds). On expiry the whole process tree is killed and the exit
     code is 124, as in GNU `timeout`.
-  - stdout/stderr go to log files; the last -Tail lines are printed at the end
+  - stdout/stderr go to log files; the last -Tail lines (at most 400, each cut to
+    -MaxLineChars) are printed at the end
     with a one-line summary: "[run-safe] exit=<code> ...".
 
   Sandbox-proof by design. Inside the Antigravity terminal sandbox on Windows,
@@ -36,6 +37,7 @@ param(
     [int]$IdleSec = 0,
     [string]$Cwd = (Get-Location).Path,
     [int]$Tail = 60,
+    [int]$MaxLineChars = 300,
     [string[]]$Env = @(),
     [string]$B64 = '',
     [Parameter(Position = 0)]
@@ -43,6 +45,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Token budget: whatever is printed here stays in the agent's context for every later turn.
+if ($Tail -gt 400) { $Tail = 400 }
 
 # ── where the logs go: system temp if writable (a sandbox may forbid it), else next to the command
 $logDir = Join-Path ([IO.Path]::GetTempPath()) 'run-safe'
@@ -83,9 +88,11 @@ $vars = @{
     PIP_NO_INPUT = '1'; PIP_DISABLE_PIP_VERSION_CHECK = '1'
     GIT_TERMINAL_PROMPT = '0'; NO_COLOR = '1'; FORCE_COLOR = '0'
 }
-foreach ($kv in $Env) {
-    $i = $kv.IndexOf('=')
-    if ($i -gt 0) { $vars[$kv.Substring(0, $i)] = $kv.Substring($i + 1) }
+foreach ($raw in $Env) {
+    foreach ($kv in ($raw -split ',')) {
+        $i = $kv.IndexOf('=')
+        if ($i -gt 0) { $vars[$kv.Substring(0, $i)] = $kv.Substring($i + 1) }
+    }
 }
 foreach ($k in $vars.Keys) { Set-Item -Path "Env:$k" -Value $vars[$k] }
 
@@ -144,7 +151,9 @@ $elapsed = [Math]::Round($sw.Elapsed.TotalSeconds, 1)
 foreach ($pair in @(@('stdout', $outLog), @('stderr', $errLog))) {
     if ((Test-Path $pair[1]) -and (Get-Item $pair[1]).Length -gt 0) {
         Write-Output "----- $($pair[0]) (last $Tail lines) -----"
-        Get-Content -Path $pair[1] -Tail $Tail -Encoding UTF8
+        Get-Content -Path $pair[1] -Tail $Tail -Encoding UTF8 | ForEach-Object {
+            if ($MaxLineChars -gt 0 -and $_.Length -gt $MaxLineChars) { $_.Substring(0, $MaxLineChars) + " ...[+$($_.Length - $MaxLineChars) chars]" } else { $_ }
+        }
     }
 }
 Remove-Item -Path $inFile, $exitFile -ErrorAction SilentlyContinue

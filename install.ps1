@@ -7,7 +7,8 @@
   1. Copies this folder to %USERPROFILE%\agent-tools (skipped when already running from there).
   2. Merges the "agent-guard" PreToolUse hook into %USERPROFILE%\.gemini\config\hooks.json
      (other hooks in that file are kept).
-  3. Installs the always-on rule %USERPROFILE%\.gemini\config\rules\terminal-execution.md.
+  3. Installs the always-on rules terminal-execution.md and token-budget.md in
+     %USERPROFILE%\.gemini\config\rules.
   4. Creates guard.config.json (global defaults) if it does not exist yet.
   5. Sets user environment variables: NEXT_TELEMETRY_DISABLED, DO_NOT_TRACK, PYTHONUTF8.
   Restart Antigravity afterwards so new sessions load the hook and the variables.
@@ -32,6 +33,7 @@ $cfgRoot = Join-Path $env:USERPROFILE '.gemini\config'
 $hooksFile = Join-Path $cfgRoot 'hooks.json'
 $ruleDir = Join-Path $cfgRoot 'rules'
 $ruleFile = Join-Path $ruleDir 'terminal-execution.md'
+$budgetRuleFile = Join-Path $ruleDir 'token-budget.md'
 
 function Read-Json($path) {
     if (Test-Path $path) {
@@ -53,7 +55,7 @@ if ($Uninstall) {
         $hooks.PSObject.Properties.Remove('agent-guard')
         Write-Utf8NoBom $hooksFile ($hooks | ConvertTo-Json -Depth 20)
     }
-    Remove-Item -Path $ruleFile -ErrorAction SilentlyContinue
+    Remove-Item -Path $ruleFile, $budgetRuleFile -ErrorAction SilentlyContinue
     foreach ($d in Get-ChildItem -Path (Join-Path $src 'agents') -Directory -ErrorAction SilentlyContinue) {
         Remove-Item -Path (Join-Path (Join-Path $cfgRoot 'agents') $d.Name) -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -68,7 +70,7 @@ if ($Uninstall) {
 # 1. code
 if ((Resolve-Path $src).Path.TrimEnd('\') -ne $dst.TrimEnd('\')) {
     New-Item -ItemType Directory -Force -Path $dst | Out-Null
-    foreach ($f in 'guard.py', 'run-safe.ps1', 'hooks.template.json', 'terminal-execution.md', 'README.md', 'test_guard.py', 'install.ps1', 'templates', 'agents') {
+    foreach ($f in 'guard.py', 'run-safe.ps1', 'hooks.template.json', 'terminal-execution.md', 'token-budget.md', 'README.md', 'test_guard.py', 'install.ps1', 'templates', 'agents') {
         $p = Join-Path $src $f
         if (Test-Path $p) { Copy-Item -Path $p -Destination $dst -Recurse -Force }
     }
@@ -88,9 +90,10 @@ if ($hooks.PSObject.Properties['agent-guard']) { $hooks.PSObject.Properties.Remo
 $hooks | Add-Member -NotePropertyName 'agent-guard' -NotePropertyValue $entry
 Write-Utf8NoBom $hooksFile ($hooks | ConvertTo-Json -Depth 20)
 
-# 3. rule
+# 3. rules
 New-Item -ItemType Directory -Force -Path $ruleDir | Out-Null
 Copy-Item -Path (Join-Path $dst 'terminal-execution.md') -Destination $ruleFile -Force
+Copy-Item -Path (Join-Path $dst 'token-budget.md') -Destination $budgetRuleFile -Force
 
 # 3b. coder agents (coder-alpha .. coder-eta) with inheritCustomizations: true, so they get the
 #     hook, the rules and each repo's AGENTS.md (agents made by define_subagent never do).
@@ -130,7 +133,7 @@ try { $null = $answer | ConvertFrom-Json; $ok = $true } catch { $ok = $false }
 Write-Output "agent-guard installed"
 Write-Output "  code:    $dst"
 Write-Output "  hook:    $hooksFile"
-Write-Output "  rule:    $ruleFile"
+Write-Output "  rules:   $ruleFile, $budgetRuleFile"
 Write-Output "  config:  $gcFile  (bypass_sandbox=$SandboxMode)"
 Write-Output "  agents:  $($agentNames -join ', ')  -> $agentsDst"
 if ($SandboxMode -ne 'never') {

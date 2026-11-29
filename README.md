@@ -69,6 +69,28 @@ Resultado verificado en una sesión real de Antigravity (sandbox activo, sin aut
 | `npm test` (vitest) | cuelgue de 4 h | 1.6 s |
 | `git push origin main` | — | bloqueado |
 
+### Presupuesto de tokens (`budget`)
+
+Todo lo que devuelve una herramienta se queda en el contexto del agente y **se reenvía en cada
+turno siguiente**, con cargo a una cuota que comparten todos los agentes en paralelo. El 2026-11-28,
+cinco agentes agotaron una cuota de 5 horas en 4 minutos, sobre todo por una línea de HTML de 145 KB
+impresa con `Select-String` y por archivos de 100 KB leídos y reescritos completos. Por eso el hook
+también se registra para `view_file` y `write_to_file`:
+
+| Llamada | Regla (valores por defecto) |
+|---|---|
+| Cualquier comando envuelto | `run-safe.ps1 -Tail 150 -MaxLineChars 300`: últimas 150 líneas por flujo, y cada línea más larga se corta con `...[+N chars]` |
+| `Get-Content`/`cat`/`type`/`more`, `Select-String`/`rg`/`grep`/`findstr` y `-Recurse` | Ya no pasan tal cual: se envuelven para que su salida quede recortada |
+| Imprimir un binario u ofimático (`.zip`, `.pdf`, `.xlsx`, `.sqlite`…), un archivo marcado `heavy_paths` o uno de más de 40 KB sin límite (`-TotalCount`/`-Tail`/`-First`) | Se deniega, y el mensaje explica qué hacer en su lugar |
+| Buscar en un archivo de líneas larguísimas (minificado o HTML de una sola línea) | Se deniega |
+| `view_file` de más de 40 KB | Exige `StartLine`/`EndLine` con un rango de 400 líneas como máximo; las imágenes no cuentan |
+| `write_to_file` sobre un archivo existente de más de 30 KB | Se deniega: se edita en su lugar con `replace_file_content` |
+
+Se ajusta en `.agent-guard.json` con el bloque `budget` (ver §5). Cada decisión queda en
+`logs/guard.log` (`"action": "deny_budget"`). La regla `token-budget.md` (siempre activa) y la
+plantilla de los coders explican lo mismo al agente; además, los coders ya no tienen
+`read_url_content` ni `search_web`, para que no traigan páginas web completas a su contexto.
+
 Si el guard falla internamente, deja pasar el comando sin cambios (y lo registra). Pero ojo: si el
 **proceso** del hook no arranca (por ejemplo, Python no está en el PATH), Antigravity **bloquea todos
 los comandos**. Por eso el instalador hace una auto-verificación.
@@ -179,7 +201,12 @@ Ajusta el guard para ese proyecto (gana el más interno; las listas se suman):
   "passthrough_patterns": ["^make\\s+lint$"],
   "daemon_patterns": ["\\bmi-servidor-dev\\b"],
   "never_wrap_patterns": ["^docker\\s+compose\\s+logs"],
-  "deny_patterns": ["\\bterraform\\s+apply\\b"]
+  "deny_patterns": ["\\bterraform\\s+apply\\b"],
+  "budget": {
+    "max_output_lines": 150, "max_line_chars": 300,
+    "view_max_bytes": 40000, "view_max_lines": 400, "overwrite_max_bytes": 30000,
+    "heavy_paths": ["/reference/compatibility/[^/]+\\.json$", "/tests/data/scans/"]
+  }
 }
 ```
 
@@ -193,6 +220,7 @@ Ajusta el guard para ese proyecto (gana el más interno; las listas se suman):
 | `daemon_patterns` | más procesos que se consideran servidores y se bloquean en primer plano |
 | `never_wrap_patterns` | comandos que se ejecutan tal cual |
 | `deny_patterns` | más comandos prohibidos (regex) |
+| `budget` | límites de salida y lectura (§2, "Presupuesto de tokens"); `heavy_paths` son regex sobre la ruta absoluta con `/`, siempre denegadas; `"enabled": false` lo apaga |
 
 Los valores globales de la máquina están en `agent-tools\guard.config.json` (lo crea el instalador).
 
@@ -269,6 +297,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -Uninstall # qui
 | `install.ps1` | instala / actualiza / desinstala |
 | `hooks.template.json` | entrada que se fusiona en `~/.gemini/config/hooks.json` |
 | `terminal-execution.md` | regla siempre activa para los agentes (se instala en `~/.gemini/config/rules/`) |
+| `token-budget.md` | regla siempre activa: leer por rangos, editar en su lugar, no imprimir datos (se instala junto a la anterior) |
 | `agents/coder.template.md` | plantilla de los 7 subagentes |
 | `agents/make_agents.py` | genera `agents/coder-*/agent.md` a partir de la plantilla |
 | `templates/AGENTS.md`, `templates/.agent-guard.json` | plantillas para nuevos repos |

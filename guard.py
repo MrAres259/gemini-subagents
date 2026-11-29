@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""agent-guard: Antigravity `PreToolUse` hook for `run_command`.
+"""agent-guard: Antigravity `PreToolUse` hook for `run_command`, `view_file` and `write_to_file`.
 
 Agents lose minutes, or hang for hours, on terminal commands that a person never
 notices: a prompt waiting for a key, a server that never exits, a test runner
@@ -21,6 +21,12 @@ fixes the command *before* it runs, for every agent and every project:
    multi-process modes are what deadlock in the Windows terminal sandbox.
 5. WaitMsBeforeAsync is raised above the timeout, so the command returns in the
    same turn instead of becoming a background task the agent has to poll.
+6. Token budget. Whatever a tool returns stays in the agent's context and is
+   re-sent on every turn, so a single huge output is paid again and again from a
+   quota all agents share. Terminal output is cut to max_output_lines x
+   max_line_chars; printing a binary, a project "heavy" file or a big file without
+   a bound is denied; view_file needs a line range on big files; write_to_file may
+   not rewrite an existing big file (edit it in place instead).
 
 A project can tune all of this with a `.agent-guard.json` file in its root (or
 any parent of the command's working directory); see README.md.
@@ -31,6 +37,7 @@ unchanged and logs the error, because a broken guard must not stop all work.
 from __future__ import annotations
 
 import base64
+import glob
 import json
 import os
 import re
@@ -79,6 +86,19 @@ DEFAULT_CONFIG: dict = {
         r"\bSet-ExecutionPolicy\b",
         r"\bformat(\.com)?\s+[a-z]:",
     ],
+    # Token budget: every byte a tool returns stays in the agent's context and is re-sent on
+    # every later turn. Measured 2026-11-28: five agents spent a 5-hour quota in 4 minutes,
+    # mostly on one 145 KB HTML line printed by Select-String and on 100 KB files read whole.
+    "budget": {
+        "enabled": True,
+        "max_output_lines": 150,     # terminal output kept per command (per stream when wrapped)
+        "max_line_chars": 300,       # longer lines are cut with a "...[+N chars]" marker
+        "view_max_bytes": 40000,     # view_file/readers: larger files need a line range or bound
+        "view_max_lines": 400,       # widest view_file range allowed on a large file
+        "overwrite_max_bytes": 30000,  # write_to_file may not replace an existing file this big
+        # regexes matched against the file's absolute path (forward slashes); always denied
+        "heavy_paths": [],
+    },
 }
 
 # First tokens of commands that are fast and read-only: run them as they are.
@@ -132,6 +152,16 @@ INSTALL_REGEX = re.compile(
     r"\b(npm|yarn|pnpm)\s+(install|i|ci|add)\b|\bpip3?\s+install\b|"
     r"\buv\s+(sync|pip|add)\b|\bpoetry\s+(install|add)\b|\bwinget\b|\bchoco\b|"
     r"\bcargo\s+fetch\b|\bgo\s+mod\s+download\b", re.I)
+
+# Token budget: commands that print a file, tools that read or replace one.
+READER_TOKENS = {"get-content", "gc", "cat", "type", "more"}
+SEARCH_TOKENS = {"select-string", "sls", "findstr", "rg", "grep"}
+BOUND_REGEX = re.compile(r"\s-(tail|totalcount|head|first|last)\s+\d+", re.I)
+BINARY_EXT = {".zip", ".7z", ".rar", ".gz", ".tgz", ".tar", ".jar", ".whl", ".exe", ".dll",
+              ".pdf", ".xlsx", ".xls", ".docx", ".doc", ".pptx", ".ppt",
+              ".sqlite", ".sqlite3", ".db", ".pyc", ".bin", ".iso"}
+IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+PATH_KEYS = ("AbsolutePath", "TargetFile", "FilePath", "Path", "File")
 
 
 # ── plumbing ────────────────────────────────────────────────────────────────
@@ -293,6 +323,140 @@ def inject_flags(cmd: str, cwd: str | None) -> tuple[str, list[str]]:
     return out, notes
 
 
+# ── token budget ────────────────────────────────────────────────────────────
+def budget_of(cfg: dict) -> dict:
+    b = cfg.get("budget") or {}
+    return b if b.get("enabled", True) else {}
+
+
+def _minified(p: Path) -> bool:
+    """Few, very long lines (minified code, one-line HTML/JSON): any match prints megabytes."""
+    try:
+        with p.open("rb") as fh:
+            head = fh.read(65536)
+    except OSError:
+        return False
+    return len(head) >= 20000 and len(head) / (head.count(b"\n") + 1) > 2000
+
+
+def heavy_reason(p: Path, b: dict, bounded: bool) -> str | None:
+    """Why printing or viewing this file would flood the agent's context; None if it is fine."""
+    try:
+        if not p.is_file():
+            return None
+        size = p.stat().st_size
+    except OSError:
+        return None
+    posix = p.resolve().as_posix()
+    if any(re.search(rx, posix, re.I) for rx in b.get("heavy_paths", [])):
+        return f"{p.name} is marked heavy for this project"
+    if p.suffix.lower() in BINARY_EXT:
+        return f"{p.name} is a binary or office/archive file"
+    if size > int(b.get("view_max_bytes", 40000)):
+        if _minified(p):
+            return f"{p.name} is {size // 1024} KB in very long lines (minified or one-line data)"
+        if not bounded:
+            return f"{p.name} is {size // 1024} KB"
+    return None
+
+
+def command_files(segment: str, cwd: str | None) -> list[Path]:
+    """Existing files a command segment names (quoted, bare, comma lists and globs)."""
+    base = cwd if cwd and os.path.isdir(cwd) else os.getcwd()
+    found: list[Path] = []
+    for m in re.finditer(r'"([^"]+)"|\'([^\']+)\'|(\S+)', segment):
+        for tok in (next(g for g in m.groups() if g)).split(","):
+            tok = tok.strip().rstrip(";)")
+            if not tok or tok.startswith(("-", "$", "|")) or ("." not in tok and "*" not in tok):
+                continue
+            pattern = tok if os.path.isabs(tok) else os.path.join(base, tok)
+            try:
+                hits = glob.glob(pattern) if any(c in tok for c in "*?[") else [pattern]
+            except Exception:
+                continue
+            found.extend(Path(h) for h in hits[:50])
+    return found
+
+
+def budget_deny_command(inner: str, cwd: str | None, b: dict) -> str | None:
+    if not b:
+        return None
+    bounded_all = bool(BOUND_REGEX.search(inner)) or bool(re.search(r"select-object\b[^|;]*-(first|last)\s+\d+", inner, re.I))
+    for seg in segments(inner):
+        tok = first_token(seg)
+        if tok not in READER_TOKENS and tok not in SEARCH_TOKENS:
+            continue
+        # A search prints matching lines, not the whole file; only binaries and one-line files hurt.
+        bounded = tok in SEARCH_TOKENS or bounded_all
+        for p in command_files(seg.split(None, 1)[1] if " " in seg.strip() else "", cwd):
+            why = heavy_reason(p, b, bounded)
+            if why:
+                return why
+    return None
+
+
+def budget_message(why: str, b: dict) -> str:
+    return (f"agent-guard (token budget): {why}. Its output would stay in your context and be re-sent "
+            "on every turn, burning the quota every agent shares. Instead: summarize it with a short "
+            "`python -c` that prints counts, keys or the first rows (each line cut to 200 chars); or find "
+            "the spot with `rg -n <pattern> <file>` and read only that range with view_file "
+            f"(StartLine/EndLine, at most {b.get('view_max_lines', 400)} lines); or bound the read "
+            "(Get-Content -TotalCount/-Tail N).")
+
+
+def needs_cap(inner: str) -> bool:
+    """Quick commands that can still print a lot: run them through run-safe, which cuts output."""
+    if re.search(r"\s-recurse\b", inner, re.I):
+        return True
+    return any(first_token(s) in READER_TOKENS or first_token(s) in SEARCH_TOKENS for s in segments(inner))
+
+
+def decide_file_tool(name: str, args: dict) -> dict:
+    """view_file / write_to_file: keep whole-file reads and rewrites of big files out of context."""
+    raw = next((args[k] for k in PATH_KEYS if args.get(k)), "")
+    path, _ = decode_arg(raw)
+    entry = {"event": "pre", "tool": name, "keys": sorted(args), "path": str(path)[:300]}
+    if not isinstance(path, str) or not path:
+        log({**entry, "action": "pass"})
+        return {}
+    cfg = load_config(str(Path(path).parent))
+    b = budget_of(cfg) if cfg.get("enabled", True) else {}
+    if not b:
+        log({**entry, "action": "pass"})
+        return {}
+    p = Path(path)
+    if name == "view_file":
+        start, _ = decode_arg(args.get("StartLine", ""))
+        end, _ = decode_arg(args.get("EndLine", ""))
+        try:
+            span = int(end) - int(start) + 1
+        except (TypeError, ValueError):
+            span = None
+        bounded = span is not None and 0 < span <= int(b.get("view_max_lines", 400))
+        # Images are shown to the model as pictures, not text: the line rules do not apply.
+        why = None if p.suffix.lower() in IMAGE_EXT else heavy_reason(p, b, bounded)
+        if why and span is not None and not bounded:
+            why += f" and the range asked is {span} lines"
+        if why:
+            log({**entry, "action": "deny_budget", "why": why})
+            return {"decision": "deny", "reason": budget_message(why, b)}
+    elif name == "write_to_file":
+        try:
+            size = p.stat().st_size if p.is_file() else 0
+        except OSError:
+            size = 0
+        if size > int(b.get("overwrite_max_bytes", 30000)):
+            why = f"{p.name} already exists and is {size // 1024} KB"
+            log({**entry, "action": "deny_budget", "why": why})
+            return {"decision": "deny", "reason": (
+                f"agent-guard (token budget): {why}; rewriting it whole costs its full size in output tokens "
+                "and drops every line you did not mean to touch. Edit it in place with replace_file_content "
+                "or multi_replace_file_content, one function or block at a time. Generated data files are "
+                "written by their script, not by hand.")}
+    log({**entry, "action": "pass"})
+    return {}
+
+
 def build_wrapped(cmd: str, cfg: dict, cat: str) -> tuple[str, int]:
     limits = cfg["categories"].get(cat) or cfg["categories"]["other"]
     timeout, idle = int(limits["timeout"]), int(limits["idle"])
@@ -302,16 +466,23 @@ def build_wrapped(cmd: str, cfg: dict, cat: str) -> tuple[str, int]:
         "if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE } elseif (-not $__ok) { exit 1 } else { exit 0 }\n"
     )
     b64 = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-    env_args = "".join(f" -Env {k}={v}" for k, v in cfg["env"].items())
+    env_items = [f"{k}={v}" for k, v in cfg["env"].items()]
+    env_args = f" -Env {','.join(env_items)}" if env_items else ""
+    b = budget_of(cfg)
+    budget_args = (f" -Tail {int(b.get('max_output_lines', 150))} -MaxLineChars {int(b.get('max_line_chars', 300))}"
+                   if b else "")
     wrapped = (
         f'powershell -NoProfile -ExecutionPolicy Bypass -File "{RUN_SAFE}" '
-        f"-TimeoutSec {timeout} -IdleSec {idle}{env_args} -B64 {b64}; exit $LASTEXITCODE"
+        f"-TimeoutSec {timeout} -IdleSec {idle}{budget_args}{env_args} -B64 {b64}; exit $LASTEXITCODE"
     )
     return wrapped, timeout
 
 
 def decide(payload: dict) -> dict:
     call = payload.get("toolCall") or {}
+    if call.get("name") in ("view_file", "write_to_file"):
+        args = call.get("args") or {}
+        return decide_file_tool(call["name"], args)
     if call.get("name") != "run_command":
         return {}
     args = call.get("args") or {}
@@ -333,6 +504,11 @@ def decide(payload: dict) -> dict:
             log({**base, "action": "deny_pattern", "pattern": p})
             return {"decision": "deny",
                     "reason": f"agent-guard: blocked by policy ({p}). This operation is reserved for the human/architect."}
+    b = budget_of(cfg)
+    why = budget_deny_command(inner, cwd if isinstance(cwd, str) else None, b)
+    if why:
+        log({**base, "action": "deny_budget", "why": why})
+        return {"decision": "deny", "reason": budget_message(why, b)}
     mode = cfg.get("bypass_sandbox", "never")
 
     def out_of_sandbox(result: dict, wrapped: bool) -> dict:
@@ -373,8 +549,15 @@ def decide(payload: dict) -> dict:
         log({**base, "action": "fix_wait", "wait_from": wait, "wait_to": need})
         result = {} if isinstance(wait, (int, float)) and wait >= need else \
             {"overwrite": {"WaitMsBeforeAsync": encode_like(need, wait_enc)}}
+        if b:  # the agent called run-safe itself: keep its output inside the budget too
+            n, w = int(b.get("max_output_lines", 150)), int(b.get("max_line_chars", 300))
+            capped = re.sub(r"-Tail\s+(\d+)", lambda m: f"-Tail {min(int(m.group(1)), n)}", cmd, flags=re.I)
+            if not re.search(r"-MaxLineChars\b", capped, re.I):
+                capped = re.sub(r"(run-safe\.ps1[\"']?)", rf"\1 -MaxLineChars {w}", capped, count=1)
+            if capped != cmd:
+                result.setdefault("overwrite", {})["CommandLine"] = encode_like(capped, cmd_enc)
         return out_of_sandbox(result, wrapped=True)
-    if is_passthrough(inner, cfg):
+    if is_passthrough(inner, cfg) and not (b and needs_cap(inner)):
         log({**base, "action": "pass"})
         return out_of_sandbox({}, wrapped=False)
 

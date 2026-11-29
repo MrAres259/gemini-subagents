@@ -46,7 +46,7 @@ def cmdline(result: dict) -> str:
 
 # ── classification ─────────────────────────────────────────────────────────
 def test_fast_readonly_commands_pass_through():
-    for c in ["Get-ChildItem -Path backend", "Get-Content log.txt -Tail 5", "git status",
+    for c in ["Get-ChildItem -Path backend", "git status",
               "Test-Path x; Get-Location", "$x = 1; Write-Output $x", "python --version"]:
         assert run(c) == {}, c
 
@@ -116,10 +116,10 @@ def test_npm_test_reads_package_json(tmp_path):
 
 
 def test_already_wrapped_only_fixes_wait():
-    r = run('powershell -File scripts\\run-safe.ps1 -TimeoutSec 60 "npm test"', wait=5000)
+    r = run('powershell -File scripts\\run-safe.ps1 -MaxLineChars 300 -TimeoutSec 60 "npm test"', wait=5000)
     assert set(r["overwrite"]) == {"WaitMsBeforeAsync"}
     assert val(r["overwrite"]["WaitMsBeforeAsync"]) == 10_000
-    assert run('powershell -File scripts\\run-safe.ps1 -TimeoutSec 60 "npm test"', wait=10_000) == {}
+    assert run('powershell -File scripts\\run-safe.ps1 -MaxLineChars 300 -TimeoutSec 60 "npm test"', wait=10_000) == {}
 
 
 # ── configuration ──────────────────────────────────────────────────────────
@@ -169,9 +169,98 @@ def test_bypass_grants_unsandboxed_permission_for_exact_command(tmp_path):
     assert r["permissionOverrides"] == [f"unsandboxed({cmdline(r)})"]
 
 
+# ── token budget ───────────────────────────────────────────────────────────
+def tool(name: str, encoded=False, **args) -> dict:
+    enc = (lambda v: json.dumps(v)) if encoded else (lambda v: v)
+    return guard.decide({"toolCall": {"name": name, "args": {k: enc(v) for k, v in args.items()}}})
+
+
+def big(path: Path, kb: int = 60, one_line=False) -> Path:
+    line = "x" * 99
+    path.write_text(("y" * kb * 1024) if one_line else "\n".join(line for _ in range(kb * 10)), encoding="utf-8")
+    return path
+
+
+def test_wrapped_commands_carry_output_caps():
+    cl = cmdline(run("pytest -q"))
+    assert "-Tail 150 -MaxLineChars 300" in cl
+
+
+def test_readers_and_recursive_listings_are_wrapped_so_output_is_capped(tmp_path):
+    (tmp_path / "log.txt").write_text("a\nb\n")
+    for c in ["Get-Content log.txt -Tail 5", "Select-String -Path log.txt -Pattern a",
+              "Get-ChildItem -Recurse", "cat log.txt"]:
+        r = run(c, cwd=str(tmp_path))
+        assert "-MaxLineChars 300" in cmdline(r), c
+        assert wrapped_cmd(r) == c
+
+
+def test_printing_big_heavy_or_binary_files_is_denied(tmp_path):
+    big(tmp_path / "page.html", one_line=True)
+    big(tmp_path / "data.json")
+    (tmp_path / "book.xlsx").write_bytes(b"PK\x03\x04")
+    for c in ["Select-String -Path page.html -Pattern caption",     # one 60 KB line: every hit floods
+              "Get-Content data.json",                               # big, unbounded
+              "rg -n caption page.html", "Get-Content *.html", "type book.xlsx",
+              'powershell -Command "Get-Content data.json"']:
+        r = run(c, cwd=str(tmp_path))
+        assert r.get("decision") == "deny" and "token budget" in r["reason"], c
+    # bounded reads and searches in normal big files are allowed (and capped by run-safe)
+    for c in ["Get-Content data.json -TotalCount 40", "Get-Content data.json | Select-Object -First 20",
+              "rg -n x data.json", "python -c \"import json; print(len(open('data.json').read()))\""]:
+        assert run(c, cwd=str(tmp_path)).get("decision") != "deny", c
+
+
+def test_project_heavy_paths(tmp_path):
+    (tmp_path / ".agent-guard.json").write_text(json.dumps({"budget": {"heavy_paths": [r"/scans/[^/]+\.txt$"]}}))
+    (tmp_path / "scans").mkdir()
+    (tmp_path / "scans" / "a.txt").write_text("small")
+    r = run("Get-Content scans/a.txt -TotalCount 5", cwd=str(tmp_path))
+    assert r["decision"] == "deny" and "marked heavy" in r["reason"]
+    assert tool("view_file", AbsolutePath=str(tmp_path / "scans" / "a.txt"))["decision"] == "deny"
+
+
+def test_agent_called_run_safe_gets_capped():
+    r = run('powershell -File "C:\\t\\run-safe.ps1" -TimeoutSec 60 -Tail 900 "npm test"')
+    cl = cmdline(r)
+    assert "-Tail 150" in cl and "-MaxLineChars 300" in cl
+
+
+def test_view_file_needs_a_range_on_big_files(tmp_path):
+    f = big(tmp_path / "mod.py")
+    small = tmp_path / "small.py"; small.write_text("print(1)\n")
+    assert tool("view_file", AbsolutePath=str(small)) == {}
+    assert tool("view_file", AbsolutePath=str(f))["decision"] == "deny"
+    assert tool("view_file", AbsolutePath=str(f), StartLine=1, EndLine=300) == {}
+    assert tool("view_file", encoded=True, AbsolutePath=str(f), StartLine=1, EndLine=300) == {}
+    assert tool("view_file", AbsolutePath=str(f), StartLine=1, EndLine=900)["decision"] == "deny"
+    one = big(tmp_path / "one.html", one_line=True)
+    assert tool("view_file", AbsolutePath=str(one), StartLine=1, EndLine=1)["decision"] == "deny"
+    png = tmp_path / "shot.png"; png.write_bytes(b"\x89PNG" + b"0" * 90_000)
+    assert tool("view_file", AbsolutePath=str(png)) == {}
+
+
+def test_write_to_file_cannot_replace_a_big_file(tmp_path):
+    f = big(tmp_path / "collector.ps1")
+    r = tool("write_to_file", TargetFile=str(f), CodeContent="x", Overwrite=True)
+    assert r["decision"] == "deny" and "replace_file_content" in r["reason"]
+    assert tool("write_to_file", TargetFile=str(tmp_path / "new.py"), CodeContent="x") == {}
+    small = tmp_path / "small.py"; small.write_text("x")
+    assert tool("write_to_file", TargetFile=str(small), CodeContent="y", Overwrite=True) == {}
+
+
+def test_budget_can_be_disabled_per_project(tmp_path):
+    (tmp_path / ".agent-guard.json").write_text(json.dumps({"budget": {"enabled": False}}))
+    f = big(tmp_path / "data.json")
+    assert run("Get-Content data.json", cwd=str(tmp_path)).get("decision") != "deny"
+    assert tool("view_file", AbsolutePath=str(f)) == {}
+    assert "-MaxLineChars" not in cmdline(run("pytest -q", cwd=str(tmp_path)))
+
+
 # ── robustness ─────────────────────────────────────────────────────────────
 def test_other_tools_untouched_and_bad_input_fails_open():
     assert guard.decide({"toolCall": {"name": "view_file", "args": {}}}) == {}
+    assert guard.decide({"toolCall": {"name": "replace_file_content", "args": {"TargetFile": "x"}}}) == {}
     out = subprocess.run([sys.executable, str(HERE / "guard.py")], input=b"{not json",
                          capture_output=True, timeout=20)
     assert out.returncode == 0 and json.loads(out.stdout) == {}
