@@ -122,6 +122,22 @@ def test_already_wrapped_only_fixes_wait():
     assert run('powershell -File scripts\\run-safe.ps1 -MaxLineChars 300 -TimeoutSec 60 "npm test"', wait=10_000) == {}
 
 
+def test_second_guard_hook_approves_what_the_first_wrapped(tmp_path):
+    # Global and project copies both run; {} from the second one made Antigravity deny the call.
+    (tmp_path / ".agent-guard.json").write_text(json.dumps({"bypass_sandbox": "all"}))
+    first = run("pytest -q", cwd=str(tmp_path))
+    second = run(cmdline(first), cwd=str(tmp_path), wait=val(first["overwrite"]["WaitMsBeforeAsync"]))
+    assert second["decision"] == "allow"
+    assert second["permissionOverrides"] == [f"unsandboxed({cmdline(first)})"]
+    assert run(cmdline(first), wait=10_000)["decision"] == "allow"  # bypass "never" still decides
+
+
+def test_wrapped_payload_is_still_checked_against_policy():
+    b64 = base64.b64encode("git push\n".encode("utf-16-le")).decode("ascii")
+    r = run(f'powershell -File "C:\\x\\run-safe.ps1" -TimeoutSec 60 -B64 {b64}; exit $LASTEXITCODE')
+    assert r["decision"] == "deny"
+
+
 # ── configuration ──────────────────────────────────────────────────────────
 def test_project_config_overrides(tmp_path):
     (tmp_path / ".agent-guard.json").write_text(json.dumps({

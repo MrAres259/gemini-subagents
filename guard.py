@@ -496,9 +496,19 @@ def decide(payload: dict) -> dict:
     # Agents often wrap commands as `powershell -Command "..."`; classify by what is inside.
     inner = inner_command(cmd)
 
-    if not cfg.get("enabled", True) or ("run-safe.ps1" in cmd and "-B64" in cmd):
+    if not cfg.get("enabled", True):
         log({**base, "action": "skip"})
         return {}
+    # Already wrapped by another agent-guard hook (global + project copies both run). Returning {}
+    # here leaves the call without a decision and Antigravity denies it "sin mensaje", so decode the
+    # payload, re-check it against the policy and approve it explicitly.
+    already = re.search(r"run-safe\.ps1\"?\s.*-B64\s+([A-Za-z0-9+/=]+)", cmd)
+    if already:
+        try:
+            inner = base64.b64decode(already.group(1)).decode("utf-16-le")
+        except Exception:
+            log({**base, "action": "deny_bad_b64"})
+            return {"decision": "deny", "reason": "agent-guard: malformed run-safe -B64 payload."}
     for p in cfg["deny_patterns"]:
         if re.search(p, inner, re.I) or re.search(p, cmd, re.I):
             log({**base, "action": "deny_pattern", "pattern": p})
@@ -525,6 +535,11 @@ def decide(payload: dict) -> dict:
             result["permissionOverrides"] = [f"unsandboxed({final})"]
         return result
 
+    if already:
+        log({**base, "action": "skip_wrapped"})
+        result = out_of_sandbox({}, wrapped=True)
+        result["decision"] = "allow"
+        return result
     if any(re.search(p, inner, re.I) for p in cfg["never_wrap_patterns"]):
         log({**base, "action": "never_wrap"})
         return out_of_sandbox({}, wrapped=False)
