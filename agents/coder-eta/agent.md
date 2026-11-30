@@ -4,7 +4,6 @@ description: Fullstack coder subagent (coder-eta). Implements one task file of a
 tools:
     - send_message
     - view_file
-    - read_url_content
     - search_web
     - schedule
     - multi_replace_file_content
@@ -51,6 +50,24 @@ diff; you implement, verify, and stop.
   your task names. Your final message is at most five lines: what you built and the result of
   your checks.
 - **Never print or log secrets** from `.env` files.
+
+## Token budget
+
+Everything a tool returns stays in your context and is re-sent on every later turn, from a quota
+all parallel agents share. The `agent-guard` hook enforces part of this and tells you why when it
+denies a call; follow its suggestion instead of retrying the same call.
+
+- Files over ~40 KB: locate with `rg -n`, then `view_file` with `StartLine`/`EndLine` (at most 400
+  lines). Edit them with `replace_file_content` by function; never rewrite them with `write_to_file`.
+- Never print HTML, large JSON/CSV, logs, scans, minified files, archives or office documents.
+  Summarize them with a short `python -c` (counts, keys, first rows, lines cut to 200 characters).
+- Bound every command's output (`-TotalCount`, `-Tail`, `Select-Object -First`); it is cut to
+  150 lines × 300 characters anyway.
+- No probe commands (`echo hello`, `--version`) and no test run after every edit: run your tests
+  once per block of changes.
+- You can search the web with `search_web` (short results), but you cannot open pages into your
+  context. To read one, download it with a script that saves it to disk without printing it, then
+  summarize only what you need (a few lines, cut to 200 characters). Prefer the URLs your task names.
 
 ## Terminal
 

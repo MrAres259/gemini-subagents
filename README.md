@@ -9,9 +9,105 @@ Incluye:
 - **`agent-guard`**: un *hook* global que revisa cada comando de terminal **antes** de que se ejecute
   y lo corrige (timeouts, bloqueos, modo de un solo proceso, fuera del sandbox).
 - **`run-safe.ps1`**: el envoltorio que ejecuta los comandos sin que puedan colgarse.
-- **7 subagentes programadores full-stack** predefinidos (`coder-alpha` … `coder-eta`) que sí heredan
-  el hook, las reglas y el `AGENTS.md` de cada repo.
-- Una **regla siempre activa** para los agentes, plantillas por proyecto y un instalador.
+- La skill **`wave-coder`**: convierte al **agente por defecto** (cuota normal) en un coder
+  disciplinado que ejecuta un plan escrito por el arquitecto. **Forma recomendada: un solo agente en
+  una sola ventana con un plan secuencial** (§0.1).
+- **`launch-wave.ps1`**: alternativa para lanzar varias tareas en paralelo, una ventana por tarea,
+  revisando `/usage` antes de lanzar.
+- 7 agentes `coder-alpha` … `coder-eta` (**obsoletos**: desde la CLI 1.5.17 cuestan ~4× de cuota;
+  ver §0; solo se instalan con `-WithCustomAgents`).
+- **Reglas siempre activas** para los agentes (`terminal-execution.md` y `token-budget.md`),
+  plantillas por proyecto y un instalador.
+
+---
+
+## 0. Cuota: no uses agentes personalizados para las olas (desde la CLI 1.5.17)
+
+**Qué pasó.** Desde **Antigravity CLI 1.5.17** (25 nov 2026), una conversación que corre un
+**agente personalizado** (`--agent`, `/agent run`, `.agents/agents/*`, `~/.gemini/config/agents/*`,
+agentes de plugins y sus subagentes) consume cuota a una tasa mayor que el agente por defecto. Un
+mantenedor lo confirmó como **intencional** en
+[google-antigravity/antigravity-cli#1890](https://github.com/google-antigravity/antigravity-cli/issues/1890),
+con una medición de **4×**. El changelog no lo menciona.
+
+**Medido en esta máquina** (transcripciones de `~/.gemini/antigravity-cli/conversations`, mismo
+modelo `Gemini 4 Hydrogen (High)` y mismo tipo de ola de 5 coders):
+
+| Ventana de 5 h hasta agotarse | CLI | Llamadas | Tokens |
+|---|---|---|---|
+| 20 nov (Hydrogen XHigh) | 1.5.13 | 499 | 6.2 M |
+| 26 nov, tarde | 1.5.16 | 447 | 5.6 M |
+| 26–27 nov, noche (la CLI se actualizó a las 00:12) | 1.5.18 | 168 | 1.8 M |
+| 27 nov | 1.5.18 | 88–190 | 1.4–2.5 M |
+| 28 nov | 1.5.20 | 133–168 | 1.3–1.8 M |
+
+El costo por llamada no cambió (~125 k tokens de contexto en promedio, antes y después); lo que
+cambió es cuánto cobra cada una. Además, las olas del 26 y 27 a tasa 4× dejaron la **cuota semanal**
+de Gemini en 9 %, y por eso cada ventana de 5 h termina antes.
+
+**Qué hacer.**
+
+- Las olas se trabajan con **un solo agente y un plan secuencial** (§0.1). Si de verdad necesitas
+  paralelo, **`launch-wave.ps1`** abre una sesión interactiva de `agy` por tarea,
+  **sin `--agent`**, con el prompt `Usa la skill wave-coder. … Lee <contexto> y ejecuta <tarea>`.
+  Las instrucciones del coder viven en la skill `wave-coder` (lo que recomienda el mantenedor: reglas
+  o skills en lugar de agentes). El hook y las reglas aplican igual que en cualquier sesión, y los
+  permisos funcionan como en tus sesiones normales.
+- El script lee `agy -p /usage` y **no lanza** si el pool del modelo está por debajo de
+  `-MinRemaining` (15 % por defecto, en 5 h o semanal), salvo que pases `-Force`. Los modelos Claude y
+  GPT (`-Model claude-sonnet-4-6`) usan **otro pool**, con su propia cuota.
+- Revisa tu cuota cuando quieras con `agy -p "/usage"` (en Git Bash: `MSYS_NO_PATHCONV=1 agy -p "/usage"`,
+  porque si no convierte `/usage` en una ruta).
+- No pidas al agente que lance subagentes, swarms ni workflows para repartir la ola: no sabemos cómo
+  se cobran, y `define_subagent` crea subagentes sin hook ni reglas.
+
+```powershell
+# Ola de 3 tareas en el pool de Gemini, desde la raíz del repo
+& "$env:USERPROFILE\agent-tools\launch-wave.ps1" -Workspace . `
+    -Context temp\proyecto\00-CONTEXT.md `
+    -Task temp\proyecto\ola-1\W1-A-api.md, temp\proyecto\ola-1\W1-B-ui.md, temp\proyecto\ola-1\W1-C-tests.md
+
+# Lo mismo en el pool de Claude, o con un comodín; -DryRun muestra los prompts sin abrir nada
+& "$env:USERPROFILE\agent-tools\launch-wave.ps1" -Workspace . -Context temp\proyecto\00-CONTEXT.md `
+    -Task temp\proyecto\ola-1\*.md -Model claude-sonnet-4-6 -DryRun
+```
+
+En modo headless (`agy -p`) en Windows Server no existe `--mode auto` (requiere el sandbox de
+Windows 11 24H2), y un permiso que haría falta pedir se **deniega solo**. Por eso el script abre
+ventanas interactivas y no usa `-p` para las tareas.
+
+### 0.1 Forma recomendada: un agente, una ventana, un plan secuencial
+
+Varias ventanas en paralelo multiplican el gasto: cada agente relee el contexto compartido y cada
+llamada reenvía su propio historial. Desde el 29 nov 2026 las olas se trabajan así, y es la forma que
+mejor ha funcionado:
+
+1. **El arquitecto** (otra IA o una persona) escribe en el repo, en `temp/<proyecto>/`:
+   - `00-CONTEXT.md`: contratos compartidos, reglas de presupuesto de tokens y el comando de pruebas.
+   - `ola-N/PLAN.md`: pasos numerados (`Paso 0`, `Paso 1`…). Cada paso trae su **Propiedad** (los
+     únicos archivos que puede tocar), qué hacer con rutas y líneas concretas, y **sus pruebas**.
+     Van primero los pasos pequeños, porque cada llamada arrastra el historial de los anteriores.
+2. **Una sola ventana** de `agy` abierta en el repo, con el modelo que quieras (por ejemplo
+   `Gemini 4 Hydrogen (High)`) y **sin `/agent`**. Se pega un solo prompt:
+
+   ```
+   Usa la skill wave-coder. Si en tu workspace no existe temp/<proyecto>/00-CONTEXT.md, detente y
+   responde 'workspace incorrecto'. Lee temp/<proyecto>/00-CONTEXT.md y ejecuta
+   temp/<proyecto>/ola-N/PLAN.md paso por paso.
+   ```
+
+3. El agente hace los pasos en orden, corre las pruebas de cada uno y **se detiene** en el primero que
+   no pase. Su mensaje final es de pocas líneas; no escribe reportes ni usa git.
+4. El arquitecto audita el diff y corre la suite. Si algo falla, escribe un plan corto de correcciones
+   (`ola-Nb`) que se ejecuta en la misma ventana: *"Lee temp/<proyecto>/ola-N/PLAN-Nb.md y ejecútalo."*
+5. Al cerrar, el arquitecto hace el commit y el push.
+
+Una ola grande se puede partir en varias conversaciones (*"ejecuta solo los Pasos 0 a 2"*), porque el
+contexto crece con cada paso.
+
+**Medido:** con el agente por defecto, 29 llamadas y ~191 k tokens gastaron el 3 % de la ventana de
+5 h (≈ 6.4 M tokens por ventana, la tasa de antes de la 1.5.17). Con agentes personalizados la misma
+ventana rendía 1.3–2.5 M.
 
 ---
 
@@ -69,9 +165,47 @@ Resultado verificado en una sesión real de Antigravity (sandbox activo, sin aut
 | `npm test` (vitest) | cuelgue de 4 h | 1.6 s |
 | `git push origin main` | — | bloqueado |
 
+### Presupuesto de tokens (`budget`)
+
+Todo lo que devuelve una herramienta se queda en el contexto del agente y **se reenvía en cada
+turno siguiente**, con cargo a una cuota que comparten todos los agentes en paralelo. El 2026-11-28,
+cinco agentes agotaron una cuota de 5 horas en 4 minutos, sobre todo por una línea de HTML de 145 KB
+impresa con `Select-String` y por archivos de 100 KB leídos y reescritos completos. Por eso el hook
+también se registra para `view_file` y `write_to_file`:
+
+| Llamada | Regla (valores por defecto) |
+|---|---|
+| Cualquier comando envuelto | `run-safe.ps1 -Tail 150 -MaxLineChars 300`: últimas 150 líneas por flujo, y cada línea más larga se corta con `...[+N chars]` |
+| `Get-Content`/`cat`/`type`/`more`, `Select-String`/`rg`/`grep`/`findstr` y `-Recurse` | Ya no pasan tal cual: se envuelven para que su salida quede recortada |
+| Imprimir un binario u ofimático (`.zip`, `.pdf`, `.xlsx`, `.sqlite`…), un archivo marcado `heavy_paths` o uno de más de 40 KB sin límite (`-TotalCount`/`-Tail`/`-First`) | Se deniega, y el mensaje explica qué hacer en su lugar |
+| Buscar en un archivo de líneas larguísimas (minificado o HTML de una sola línea) | Se deniega |
+| `view_file` de más de 40 KB | Exige `StartLine`/`EndLine` con un rango de 400 líneas como máximo; las imágenes no cuentan |
+| `write_to_file` sobre un archivo existente de más de 30 KB | Se deniega: se edita en su lugar con `replace_file_content` |
+
+Se ajusta en `.agent-guard.json` con el bloque `budget` (ver §5). Cada decisión queda en
+`logs/guard.log` (`"action": "deny_budget"`). La regla `token-budget.md` (siempre activa) y la
+plantilla de los coders explican lo mismo al agente. Además, los coders conservan `search_web`
+(resultados cortos) pero ya no tienen `read_url_content`: el hook no puede recortar lo que esa
+herramienta devuelve, y una página de documentación entra completa (100–200 KB) al contexto. Para
+leer una página, el coder la descarga a disco con un script y resume solo lo que necesita.
+
+**Limitación observada:** en `guard.log` solo aparecen llamadas de `run_command`; Antigravity no
+parece pasar `view_file` ni `write_to_file` por el hook. Los límites de lectura y reescritura de
+archivos dependen, en la práctica, de la regla `token-budget.md` y de la skill `wave-coder`; los
+límites de salida de la terminal sí se aplican.
+
 Si el guard falla internamente, deja pasar el comando sin cambios (y lo registra). Pero ojo: si el
 **proceso** del hook no arranca (por ejemplo, Python no está en el PATH), Antigravity **bloquea todos
 los comandos**. Por eso el instalador hace una auto-verificación.
+
+**Guard global y guard del proyecto a la vez.** Si un repo trae su propia copia del hook
+(`.agents/hooks.json` → `.agents/agent-guard/guard.py`) además del global, Antigravity ejecuta las
+dos. La primera envuelve el comando (`run-safe.ps1 … -B64 …`) y la segunda recibe ese comando ya
+envuelto. Antes respondía `{}` (sin decisión) y Antigravity lo trataba como **denegación sin
+mensaje**: todo comando envuelto fallaba con *"tool call denied by pre-tool hook"*. Ahora la segunda
+decodifica el contenido, lo vuelve a revisar contra `deny_patterns` y el presupuesto, y lo aprueba
+explícitamente (`"action": "skip_wrapped"` en el log). Así, envolver un `git push` en base64 no se
+salta la política.
 
 ---
 
@@ -90,11 +224,12 @@ los comandos**. Por eso el instalador hace una auto-verificación.
 cd $env:USERPROFILE
 git clone https://github.com/MrAres259/gemini-subagents.git agent-tools
 
-# 2. Instalar (hook, regla, 7 subagentes, variables de entorno)
+# 2. Instalar (hook, reglas, skill wave-coder, launch-wave, variables de entorno)
 powershell -NoProfile -ExecutionPolicy Bypass -File agent-tools\install.ps1
 ```
 
-Debe terminar con `self-check: OK` y la lista `agents: coder-alpha, ... coder-eta`.
+Debe terminar con `self-check: OK` y un resumen que incluye la skill `wave-coder`. Los agentes
+`coder-*` solo se instalan con `-WithCustomAgents` (§4).
 
 ```powershell
 # 3. PASO MANUAL (una vez por máquina): permiso para correr fuera del sandbox
@@ -113,18 +248,23 @@ esperando. Solo afecta a comandos de terminal; el guard sigue filtrándolos.
 1. En una sesión nueva, dentro de cualquier repo, pide: *"corre `Get-ChildItem` y `git status`"*.
 2. Abre `%USERPROFILE%\agent-tools\logs\guard.log`: debe haber una línea JSON por comando
    (`"action": "pass"`, `"wrap"` o `"deny_..."`).
-3. Pide: *"invoca al subagente existente coder-alpha para que corra `git status`"*. Su línea también
-   debe aparecer en el log. Si no aparece, ese subagente no está heredando el hook (ver §8).
+3. Pide: *"usa la skill wave-coder y dime en una línea qué reglas sigues"*: debe mencionar la
+   Propiedad, las pruebas por paso y que no usa git.
 4. Opcional, pruebas del kit:
    ```powershell
    cd $env:USERPROFILE\agent-tools
-   python -m pytest test_guard.py -q     # lógica del guard (19 pruebas)
+   python -m pytest test_guard.py -q     # lógica del guard (29 pruebas)
    python e2e_guard.py                   # ejecución real: exit codes, comillas, matar cuelgues
    ```
 
 ---
 
-## 4. Los subagentes `coder-alpha` … `coder-eta`
+## 4. Los subagentes `coder-alpha` … `coder-eta` (obsoletos)
+
+> **Ya no se usan para las olas.** Desde la CLI 1.5.17 cuestan ~4× de cuota (§0). El instalador ya
+> no los instala salvo con `-WithCustomAgents`, y quita los que había instalado. Sus instrucciones
+> viven ahora en la skill `skills/wave-coder/SKILL.md`, que usa `launch-wave.ps1`. Esta sección queda
+> como referencia.
 
 Siete programadores **full-stack** (Python/FastAPI, TypeScript/React/Next.js, datos, scripts,
 pruebas) pensados para trabajar **en paralelo** en un mismo repo, cada uno con su archivo de tarea.
@@ -179,7 +319,12 @@ Ajusta el guard para ese proyecto (gana el más interno; las listas se suman):
   "passthrough_patterns": ["^make\\s+lint$"],
   "daemon_patterns": ["\\bmi-servidor-dev\\b"],
   "never_wrap_patterns": ["^docker\\s+compose\\s+logs"],
-  "deny_patterns": ["\\bterraform\\s+apply\\b"]
+  "deny_patterns": ["\\bterraform\\s+apply\\b"],
+  "budget": {
+    "max_output_lines": 150, "max_line_chars": 300,
+    "view_max_bytes": 40000, "view_max_lines": 400, "overwrite_max_bytes": 30000,
+    "heavy_paths": ["/reference/compatibility/[^/]+\\.json$", "/tests/data/scans/"]
+  }
 }
 ```
 
@@ -193,6 +338,7 @@ Ajusta el guard para ese proyecto (gana el más interno; las listas se suman):
 | `daemon_patterns` | más procesos que se consideran servidores y se bloquean en primer plano |
 | `never_wrap_patterns` | comandos que se ejecutan tal cual |
 | `deny_patterns` | más comandos prohibidos (regex) |
+| `budget` | límites de salida y lectura (§2, "Presupuesto de tokens"); `heavy_paths` son regex sobre la ruta absoluta con `/`, siempre denegadas; `"enabled": false` lo apaga |
 
 Los valores globales de la máquina están en `agent-tools\guard.config.json` (lo crea el instalador).
 
@@ -236,9 +382,11 @@ Cambiar de modo: `install.ps1 -SandboxMode wrapped` (o `never` / `all`).
 | Síntoma | Causa probable | Qué hacer |
 |---|---|---|
 | **Todos** los comandos fallan con "pre-tool hook failure" | el hook no puede ejecutarse | `python --version` en una terminal nueva; vuelve a correr `install.ps1` y revisa `self-check` |
+| Los comandos envueltos fallan con "tool call denied by pre-tool hook" **sin mensaje**, y en `guard.log` aparecen como `wrap` | guard global y del proyecto sin la corrección de §2 | actualiza (`git pull`) y copia `guard.py` también a `.agents/agent-guard/` del repo; no hace falta reiniciar Antigravity |
+| El agente dice que no puede seguir porque las pruebas de un paso no pasan | la skill se detiene a propósito en el primer paso en rojo | el arquitecto revisa, corrige el plan y le pide continuar desde ese paso |
 | "hook configuration error: Errno 22" | la ruta del script del hook tiene comillas | reinstala (el instalador usa la ruta sin comillas o en formato 8.3) |
 | El agente dice que un comando necesita permiso "unsandboxed" | falta el paso manual de la §3 | añade `"unsandboxed(regex:.*)"` y reinicia |
-| Un subagente no aparece en `guard.log` | fue creado con `define_subagent` | usa `coder-*` por nombre (§4) |
+| Un subagente no aparece en `guard.log` | fue creado con `define_subagent` | no lances subagentes: usa un solo agente con la skill `wave-coder` (§0.1) |
 | `exit=124 KILLED` | el comando se colgó o dejó de escribir salida | leer el log que indica la línea `[run-safe]`; ajustar `categories` si de verdad es lento |
 | Un comando legítimo aparece bloqueado | coincide con `deny_patterns` o con un patrón de servidor | lánzalo desacoplado o ajusta `.agent-guard.json` del proyecto |
 
@@ -264,12 +412,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -Uninstall # qui
 
 | Archivo | Qué es |
 |---|---|
-| `guard.py` | el hook (`PreToolUse` sobre `run_command`) |
+| `guard.py` | el hook (`PreToolUse` sobre `run_command`, `view_file` y `write_to_file`) |
+| `launch-wave.ps1` | lanza una ola: una ventana de `agy` por tarea, agente por defecto, con revisión de `/usage` (§0) |
+| `skills/wave-coder/SKILL.md` | instrucciones del coder para las olas (se instala en `~/.gemini/config/skills/`) |
 | `run-safe.ps1` | el envoltorio; también se puede usar a mano: `run-safe.ps1 -TimeoutSec 120 -IdleSec 60 "npm test"` |
 | `install.ps1` | instala / actualiza / desinstala |
 | `hooks.template.json` | entrada que se fusiona en `~/.gemini/config/hooks.json` |
 | `terminal-execution.md` | regla siempre activa para los agentes (se instala en `~/.gemini/config/rules/`) |
-| `agents/coder.template.md` | plantilla de los 7 subagentes |
+| `token-budget.md` | regla siempre activa: leer por rangos, editar en su lugar, no imprimir datos (se instala junto a la anterior) |
+| `agents/coder.template.md` | plantilla de los 7 subagentes (obsoletos; solo con `-WithCustomAgents`) |
 | `agents/make_agents.py` | genera `agents/coder-*/agent.md` a partir de la plantilla |
 | `templates/AGENTS.md`, `templates/.agent-guard.json` | plantillas para nuevos repos |
 | `test_guard.py` | pruebas de la lógica del guard |
@@ -280,6 +431,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -Uninstall # qui
 ## Limitaciones conocidas
 
 - Solo Windows (el envoltorio es PowerShell).
-- Los subagentes creados con `define_subagent` siguen sin protección; usa los `coder-*`.
+- Los subagentes creados con `define_subagent` siguen sin protección: trabaja con un solo agente
+  (§0.1).
+- `view_file` y `write_to_file` no pasan por el hook en la versión actual de Antigravity (§2).
 - Las cifras de la §1 son de una máquina y una versión de Antigravity concretas; si una actualización
   cambia el sandbox, vuelve a medir antes de cambiar `bypass_sandbox`.
