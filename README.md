@@ -76,6 +76,12 @@ En modo headless (`agy -p`) en Windows Server no existe `--mode auto` (requiere 
 Windows 11 24H2), y un permiso que haría falta pedir se **deniega solo**. Por eso el script abre
 ventanas interactivas y no usa `-p` para las tareas.
 
+> **Nuevo (dic 2026):** la forma validada más rápida son las **olas paralelas con contratos**: 4
+> terminales con el agente por defecto (sin `/agent`, sin el 4×), una tarea con Propiedad disjunta
+> cada una, y una integración al final. Ver [`docs/olas-paralelas.md`](docs/olas-paralelas.md)
+> (documentada; los cambios al kit para soportarla están listados ahí, §6). El plan secuencial de
+> abajo queda para olas chicas y correcciones.
+
 ### 0.1 Forma recomendada: un agente, una ventana, un plan secuencial
 
 Varias ventanas en paralelo multiplican el gasto: cada agente relee el contexto compartido y cada
